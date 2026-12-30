@@ -22,7 +22,7 @@ Run two services against one Postgres database.
 - Django owns all models, migrations, the admin, and django-db-purge.
 
 FastAPI never creates or alters tables. Schema changes have one source, the
-Django migrations, which run as a one-off task and not on container start.
+Django migrations, which run as a Kubernetes Job and not on container start.
 Containers that migrate on start can race each other when several start
 together, and a failed migration would look like a failed deploy of the
 service itself.

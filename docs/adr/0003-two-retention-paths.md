@@ -21,7 +21,7 @@ and an unguarded command would expose ad hoc requests to mistakes.
 
 Use both paths of `django-db-purge[mcp,otel]==2.4.0`.
 
-**Scheduled.** `db_purge` runs as a scheduled ECS task. It validates every
+**Scheduled.** `db_purge` runs as a Kubernetes CronJob. It validates every
 policy before deleting anything, then deletes expired rows in batches (default
 1000 rows, one transaction each). By package design it has no preview, row cap,
 or confirmation. Its safety comes from a deterministic, age-based rule.
@@ -37,6 +37,7 @@ token. The row cap is 10,000.
 - A wrong retention period in the scheduled policy deletes data with no second
   check, so changes to it need careful review.
 - The guarded server is stdio only, holds tokens in process memory, and has no
-  listening port. It runs as one on-demand process, through ECS Exec or a
-  bastion. Preview and execute must reach the same process.
+  listening port. It runs as one on-demand process, through `kubectl exec` in
+  a running pod or as a one-off pod. Preview and execute must reach the same
+  process, so they must share one session.
 - Deletes above the cap are refused on the guarded path.

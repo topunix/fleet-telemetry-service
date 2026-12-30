@@ -6,35 +6,35 @@ behind it are in [docs/adr/](adr/).
 ## Problem
 
 A fleet of devices checks in, reports status, and emits heartbeats. The service
-must answer two questions: what state is each device in now, and what has it
-reported over time? The first needs one small, current record per device. The
-second needs an append-only table that grows until something deletes from it.
-Devices also retry, so a repeated submission must not become a duplicate row.
+must answer what state each device is in now, which needs one current record per
+device, and what it has reported over time, which needs an append-only table
+that grows until something deletes from it. Retries must not create duplicate
+rows.
 
 ## Non-goals
 
-- Kubernetes ([ADR 0002](adr/0002-ecs-fargate-instead-of-kubernetes.md))
 - Metrics and alerting
 - A queue between ingest and the database
 - Table partitioning
 - Performance tuning
 
-One measured load run of a few thousand simulated devices is planned. Its
-numbers will be reported as measured.
+One load run of a few thousand simulated devices is planned, reported as
+measured.
 
 ## Architecture diagram
 
 ```mermaid
+%%{init: {"flowchart": {"rankSpacing": 38}}}%%
 flowchart TB
-  D[Devices] --> ALB[Load balancer]
+  D[Devices] --> ALB[AWS load balancer, created by the Ingress]
   O[Operators] --> ALB
-  subgraph ECS[ECS Fargate]
-    F[FastAPI ingest]
-    J[Django admin]
-    M[One-off migration task]
-    P[Scheduled db_purge task]
+  subgraph EKS[EKS, private subnets]
+    F[FastAPI ingest Deployment]
+    J[Django admin Deployment]
+    M[Migration Job]
+    P[db_purge CronJob]
+    G[On-demand MCP purge server]
   end
-  G[On-demand MCP purge server]
   ALB --> F
   ALB --> J
   F --> DB[(Postgres on RDS, private subnets)]
@@ -42,26 +42,31 @@ flowchart TB
   M --> DB
   P --> DB
   G --> DB
-  X[Operator or agent] -->|stdio, ECS Exec or bastion| G
+  X[Operator or agent] -->|stdio over kubectl| G
 ```
 
 FastAPI handles ingest because it is a narrow, typed, async API. Django owns the
-models, migrations, admin, and purge package
-([ADR 0001](adr/0001-fastapi-ingest-django-admin-and-purge.md)). Sharing one
-database avoids synchronizing two copies of the data.
+models, migrations, admin, and purge package ([ADR
+0001](adr/0001-fastapi-ingest-django-admin-and-purge.md)). Sharing one database
+avoids synchronizing two copies of the data. Both run on EKS, on a managed node
+group ([ADR 0002](adr/0002-eks-as-the-deploy-target.md)), each as a Deployment
+with two or more replicas, resource requests and limits, and readiness and
+liveness probes. Traffic enters through an Ingress backed by an AWS Application
+Load Balancer. Migrations run as a Kubernetes Job, not on container start. Each
+workload has its own IAM role, bound to its Kubernetes service account through
+EKS Pod Identity or IRSA. Secrets come from AWS Secrets Manager. None are
+committed in manifests.
 
-Terraform provisions the VPC, subnets, RDS, load balancer, ECS, and IAM. Its
-state is remote and locked, so concurrent applies cannot corrupt it. GitHub
-Actions builds and deploys on merge to main through OIDC, so no long-lived AWS
-keys exist to leak. Application secrets come from AWS Secrets Manager, not from
-the repository or images.
+Terraform provisions the VPC, subnets, RDS, EKS, and IAM, with remote, locked
+state. GitHub Actions builds and deploys on merge to main through OIDC, so no
+long-lived AWS keys exist to leak.
 
 ## Data model
 
 Django defines these. The list is logical, not final column names.
 
-- **Device**: identity, current state, and last-seen timestamp. Keeping current
-  state here means reading it never scans telemetry.
+- **Device**: identity, current state, and last-seen timestamp, so reading current
+  state never scans telemetry.
 - **Device credential**: one per device, so a request identifies exactly one
   device.
 - **Telemetry**: append-only rows, each tied to a device and carrying the
@@ -87,38 +92,38 @@ exporter.
 
 ## Retention strategy
 
-Both paths come from `django-db-purge[mcp,otel]==2.4.0`
-([ADR 0003](adr/0003-two-retention-paths.md)).
+Both paths come from `django-db-purge[mcp,otel]==2.4.0` ([ADR
+0003](adr/0003-two-retention-paths.md)).
 
 | | Scheduled | Guarded |
 | --- | --- | --- |
 | Use | Routine expiry by age | Ad hoc delete, such as one decommissioned device |
-| Runs as | Scheduled ECS task | One on-demand process |
+| Runs as | Kubernetes CronJob | One on-demand process |
 | Safeguard | All policies validated before any delete | Preview, then a matching single-use token |
 | Limit | Batches of 1000 by default, no row cap | 10,000 rows |
 
-The scheduled path is deterministic and unattended, so a confirmation step would
-have nobody to answer it. The guarded path takes requests from an operator or
-agent, who could be mistaken, so it shows the row count and sample rows before
-it will delete. Its server speaks stdio only and keeps tokens in memory, which
-is why it is a single process with no listening port and not a service behind
-the load balancer.
+The scheduled path is unattended, so nobody could answer a confirmation step.
+The guarded path takes requests from an operator or agent, who could be
+mistaken, so it shows the row count and sample rows before it will delete. Its
+server speaks stdio only and keeps tokens in memory, so it is a single process
+with no listening port, run through `kubectl exec` in a running pod or as a
+one-off pod.
 
 ## Cost
 
 The stack is stood up, evidenced, and destroyed. The Terraform is the
 deliverable, not a running environment. An AWS budget alarm exists before the
-first apply, so a forgotten resource is noticed. Fargate avoids the EKS control
-plane, which alone is about $73 a month before nodes.
+first apply. The EKS control plane is about $0.10 an hour (roughly $73 a month)
+before nodes. Kubernetes creates the load balancer, so teardown deletes the
+Ingress before `terraform destroy`.
 
 ## What I would add next
 
 | Addition | Worthwhile when |
 | --- | --- |
-| Kubernetes (EKS or k3s) | The system needs scheduling or extension features that ECS lacks, or must run outside AWS |
 | Metrics, a dashboard, and two alerts | The stack stays up long enough that a fault could go unseen |
-| A repeatable benchmark with a bottleneck fix | The load run shows a limit that would constrain the target fleet size |
-| Postgres partitioning with a purge benchmark | Batched deletes cannot keep pace with ingest, or their cleanup slows other queries |
-| Security scanning in CI (Semgrep, Trivy, Checkov) | Code, images, and Terraform exist to scan and change often enough that manual review misses regressions |
-| Offline detection and credential revocation | Something must act on a silent device, or a credential can be lost or stolen while its device record remains |
-| A queue layer between ingest and the database | Bursts exceed what the database can absorb, or ingest must accept data while the database is down |
+| Repeatable benchmark, bottleneck fix | The load run shows a limit that would constrain the target fleet size |
+| Postgres partitioning, purge benchmark | Batched deletes lag ingest, or their cleanup slows other queries |
+| CI scanning (Semgrep, Trivy, Checkov) | Code, images, and Terraform change too often for manual review |
+| Offline detection, credential revocation | A silent device or a stolen credential must trigger action |
+| Queue between ingest and database | Bursts exceed the database, or ingest must continue while it is down |

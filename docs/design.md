@@ -1,7 +1,7 @@
 # Design note
 
-Status: design phase. This note describes the intended design. The decisions
-behind it are in [docs/adr/](adr/).
+Status: design phase. This is the intended design. Decisions are in
+[docs/adr/](adr/).
 
 ## Problem
 
@@ -24,7 +24,7 @@ measured.
 ## Architecture diagram
 
 ```mermaid
-%%{init: {"flowchart": {"rankSpacing": 38}}}%%
+%%{init: {"flowchart": {"rankSpacing": 30}}}%%
 flowchart TB
   D[Devices] --> ALB[AWS load balancer, created by the Ingress]
   O[Operators] --> ALB
@@ -33,7 +33,7 @@ flowchart TB
     J[Django admin Deployment]
     M[Migration Job]
     P[db_purge CronJob]
-    G[On-demand MCP purge server]
+    G[MCP purge server, one-off pod]
   end
   ALB --> F
   ALB --> J
@@ -63,7 +63,7 @@ long-lived AWS keys exist to leak.
 
 ## Data model
 
-Django defines these. The list is logical, not final column names.
+Django defines these (logical names, not final columns).
 
 - **Device**: identity, current state, and last-seen timestamp, so reading current
   state never scans telemetry.
@@ -80,9 +80,8 @@ Django defines these. The list is logical, not final column names.
 2. The load balancer adds an `X-Amzn-Trace-Id` header and forwards the request.
 3. FastAPI starts the trace, rejects unknown devices, and validates the body
    against a Pydantic model.
-4. It writes the telemetry row and updates the device's current state and
-   last-seen timestamp. A retry with the same identifier creates no second row,
-   so a device that never saw a response can safely send again.
+4. It writes the telemetry row and updates the device's state and last-seen
+   timestamp. A retry creates no second row, so resending is safe.
 
 FastAPI and Django both use OpenTelemetry, including database spans. The load
 balancer does not emit OpenTelemetry spans, so the trace starts at FastAPI and
@@ -98,22 +97,23 @@ Both paths come from `django-db-purge[mcp,otel]==2.4.0` ([ADR
 | | Scheduled | Guarded |
 | --- | --- | --- |
 | Use | Routine expiry by age | Ad hoc delete, such as one decommissioned device |
-| Runs as | Kubernetes CronJob | One on-demand process |
+| Runs as | Kubernetes CronJob | One-off pod |
 | Safeguard | All policies validated before any delete | Preview, then a matching single-use token |
 | Limit | Batches of 1000 by default, no row cap | 10,000 rows |
 
-The scheduled path is unattended, so nobody could answer a confirmation step.
-The guarded path takes requests from an operator or agent, who could be
-mistaken, so it shows the row count and sample rows before it will delete. Its
-server speaks stdio only and keeps tokens in memory, so it is a single process
-with no listening port, run through `kubectl exec` in a running pod or as a
-one-off pod.
+The scheduled path is unattended, so nobody could confirm it. Guarded requests
+come from an operator or agent who could be mistaken, so preview shows the row
+count and sample rows. The server speaks stdio only, has no listening port, and
+keeps tokens in memory. It runs as a one-off pod with its own Kubernetes service
+account and IAM role: it gets least privilege instead of borrowing an
+application pod's role, and a rolling update cannot replace it and lose tokens
+between preview and execute.
 
 ## Cost
 
-The stack is stood up, evidenced, and destroyed. The Terraform is the
-deliverable, not a running environment. An AWS budget alarm exists before the
-first apply. The EKS control plane is about $0.10 an hour (roughly $73 a month)
+The stack is stood up, evidenced, and destroyed; Terraform is the deliverable.
+An AWS budget alarm exists before the first apply. Nodes sit in private subnets and reach AWS APIs and image
+registries through one NAT gateway, which is part of the running cost. The EKS control plane is about $0.10 an hour (roughly $73 a month)
 before nodes. Kubernetes creates the load balancer, so teardown deletes the
 Ingress before `terraform destroy`.
 

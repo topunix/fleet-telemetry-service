@@ -37,7 +37,11 @@ token. The row cap is 10,000.
 - A wrong retention period in the scheduled policy deletes data with no second
   check, so changes to it need careful review.
 - The guarded server is stdio only, holds tokens in process memory, and has no
-  listening port. It runs as one on-demand process, through `kubectl exec` in
-  a running pod or as a one-off pod. Preview and execute must reach the same
-  process, so they must share one session.
+  listening port. Preview and execute must reach the same process, so they
+  must share one session.
+- The server runs as a one-off pod with its own Kubernetes service account and
+  its own IAM role. The purge path gets a least-privilege role instead of
+  borrowing an application pod's role, and a rolling update of the application
+  cannot replace the pod and lose the in-memory tokens between preview and
+  execute.
 - Deletes above the cap are refused on the guarded path.

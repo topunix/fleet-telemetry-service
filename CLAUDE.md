@@ -20,7 +20,8 @@
 - ADRs live in `docs/adr/`, numbered, and are never edited after acceptance. A
   changed decision gets a new ADR that supersedes the old one.
 - Claim rules: docs describe only what this repo demonstrates. No claims of
-  production experience, scale, incident handling, or Kubernetes.
+  production experience, scale, or incident handling. No claims of production
+  Kubernetes operations.
 
 ## Working style
 
